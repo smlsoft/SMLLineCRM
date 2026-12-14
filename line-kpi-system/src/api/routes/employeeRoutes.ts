@@ -9,6 +9,12 @@ import { readOptionalAdmin } from '../middleware/jwtAuth';
 import { canStoreViewablePassword, decryptPassword, encryptPassword } from '../../services/assistantPasswordCrypto';
 import { masterIdCache } from '../../services/MasterIdCache';
 import { reclassifyEmployeeMessages } from '../../services/EmployeeReclassifier';
+import { syncEmployeeToHr, type HrStaffInput } from '../../services/HrStaffSync';
+import { config } from '../../config';
+
+/** Pushes the employee to sml-hr after a change; never fails or delays the request. */
+const pushToHr = (emp: HrStaffInput, previousUsername?: string | null) =>
+  syncEmployeeToHr(config.hrSync, emp, previousUsername);
 
 const router = Router();
 
@@ -114,6 +120,8 @@ router.put('/:id/assistant-login', async (req: Request, res: Response) => {
     throw err;
   }
 
+  pushToHr(emp);
+
   const out = emp.toObject();
   delete out.assistantPasswordHash;
   delete out.assistantPasswordEnc;
@@ -179,6 +187,7 @@ router.get('/:id/assistant-login/password', async (req: Request, res: Response) 
 // Removes the AI assistant login (username, password, switch). The employee record stays and the
 // username becomes free for another employee.
 router.delete('/:id/assistant-login', async (req: Request, res: Response) => {
+  const before = await Employee.findById(req.params.id).select('assistantUsername').lean();
   const emp = await Employee.findByIdAndUpdate(
     req.params.id,
     {
@@ -188,6 +197,7 @@ router.delete('/:id/assistant-login', async (req: Request, res: Response) => {
     { new: true }
   );
   if (!emp) { res.status(404).json({ error: 'Not found' }); return; }
+  pushToHr(emp, before?.assistantUsername);
   res.json(emp);
 });
 
@@ -205,6 +215,7 @@ router.put('/:id', async (req: Request, res: Response) => {
   const emp = await Employee.findByIdAndUpdate(req.params.id, body, { new: true, runValidators: true });
   if (!emp) { res.status(404).json({ error: 'Not found' }); return; }
   await masterIdCache.refresh();
+  pushToHr(emp);
   // Re-classify ในกรณีที่ cache ล้าหลัง หรือ lineUserId เพิ่งถูกแก้ไข
   reclassifyEmployeeMessages(emp.lineUserId, emp._id as Types.ObjectId).catch((err) =>
     console.warn('[employeeRoutes] reclassify failed:', err)
@@ -217,6 +228,7 @@ router.delete('/:id', async (req: Request, res: Response) => {
   const emp = await Employee.findByIdAndUpdate(req.params.id, { isActive: false }, { new: true });
   if (!emp) { res.status(404).json({ error: 'Not found' }); return; }
   await masterIdCache.refresh();
+  pushToHr(emp);
   res.json({ message: 'Deactivated', employee: emp });
 });
 
