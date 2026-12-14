@@ -49,4 +49,9 @@ export const config = {
   layer1WorkerUrl: optional('LAYER1_WORKER_URL', ''),
   /** Secret for the viewable copy of employee assistant passwords; empty = passwords cannot be viewed. */
   assistantPasswordKey: optional('ASSISTANT_PASSWORD_KEY', ''),
+  /** sml-hr staff sync API (base URL + key); either empty = employee changes are not pushed. */
+  hrSync: {
+    url: optional('HR_SYNC_URL', ''),
+    apiKey: optional('HR_SYNC_API_KEY', ''),
+  },
 } as const;
