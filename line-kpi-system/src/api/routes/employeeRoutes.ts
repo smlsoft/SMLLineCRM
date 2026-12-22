@@ -3,9 +3,7 @@ import { Types } from 'mongoose';
 import bcrypt from 'bcryptjs';
 import { Employee } from '../../models/Employee';
 import { AssistantPasswordView, type AssistantPasswordViewOutcome } from '../../models/AssistantPasswordView';
-import { AdminUser, getEffectivePermissions } from '../../models/AdminUser';
-import { PermissionGroup } from '../../models/PermissionGroup';
-import { readOptionalAdmin } from '../middleware/jwtAuth';
+import { readLiveAdmin, readOptionalAdmin, requireLivePermission } from '../middleware/jwtAuth';
 import { canStoreViewablePassword, decryptPassword, encryptPassword } from '../../services/assistantPasswordCrypto';
 import { masterIdCache } from '../../services/MasterIdCache';
 import { reclassifyEmployeeMessages } from '../../services/EmployeeReclassifier';
@@ -17,6 +15,9 @@ const pushToHr = (emp: HrStaffInput, previousUsername?: string | null) =>
   syncEmployeeToHr(config.hrSync, emp, previousUsername);
 
 const router = Router();
+
+/** On every route that changes an employee: an assistant login opens that person's chats in the staff apps. */
+const canManage = requireLivePermission('employees');
 
 // GET /api/v1/employees
 router.get('/', async (_req: Request, res: Response) => {
@@ -32,7 +33,7 @@ router.get('/:id', async (req: Request, res: Response) => {
 });
 
 // POST /api/v1/employees
-router.post('/', async (req: Request, res: Response) => {
+router.post('/', canManage, async (req: Request, res: Response) => {
   const { lineUserId, name, employeeCode, department, assignedGroupIds } = req.body as {
     lineUserId: string;
     name: string;
@@ -63,7 +64,7 @@ const MAX_PASSWORD_BYTES = 72;
 // PUT /api/v1/employees/:id/assistant-login
 // Sets the AI assistant app login. Body: { username?, password?, enabled? } (each optional).
 // Login can be turned on only when the employee has both a username and a password.
-router.put('/:id/assistant-login', async (req: Request, res: Response) => {
+router.put('/:id/assistant-login', canManage, async (req: Request, res: Response) => {
   const { username, password, enabled } = (req.body ?? {}) as {
     username?: unknown;
     password?: unknown;
@@ -139,11 +140,7 @@ router.get('/:id/assistant-login/password', async (req: Request, res: Response) 
   if (!Types.ObjectId.isValid(employeeId)) { res.status(400).json({ error: 'Invalid id' }); return; }
 
   const token = readOptionalAdmin(req);
-  // A signed token is trusted only to name an AdminUser id: anything but an ObjectId string (an object
-  // would become a query operator, a bad string a CastError) is treated as no account.
-  const sub: unknown = token?.sub;
-  const subId = typeof sub === 'string' && Types.ObjectId.isValid(sub) ? sub : null;
-  const user = subId ? await AdminUser.findById(subId) : null;
+  const { user, subId, allowed } = await readLiveAdmin(req, 'employees');
   const log = (outcome: AssistantPasswordViewOutcome, employeeName?: string) =>
     AssistantPasswordView.create({
       employeeId,
@@ -155,11 +152,6 @@ router.get('/:id/assistant-login/password', async (req: Request, res: Response) 
       viewedAt: new Date(),
     });
 
-  let allowed = false;
-  if (user && user.isActive) {
-    const group = user.groupId ? await PermissionGroup.findById(user.groupId) : null;
-    allowed = user.isSuperAdmin || getEffectivePermissions(user, group).includes('employees');
-  }
   if (!allowed) {
     await log('denied');
     res.status(403).json({ error: 'ต้องเข้าสู่ระบบด้วยบัญชีที่มีสิทธิ์จัดการพนักงาน' });
@@ -186,7 +178,7 @@ router.get('/:id/assistant-login/password', async (req: Request, res: Response) 
 // DELETE /api/v1/employees/:id/assistant-login
 // Removes the AI assistant login (username, password, switch). The employee record stays and the
 // username becomes free for another employee.
-router.delete('/:id/assistant-login', async (req: Request, res: Response) => {
+router.delete('/:id/assistant-login', canManage, async (req: Request, res: Response) => {
   const before = await Employee.findById(req.params.id).select('assistantUsername').lean();
   const emp = await Employee.findByIdAndUpdate(
     req.params.id,
@@ -204,7 +196,7 @@ router.delete('/:id/assistant-login', async (req: Request, res: Response) => {
 const EDITABLE_FIELDS = ['lineUserId', 'name', 'employeeCode', 'department', 'assignedGroupIds', 'isActive'] as const;
 
 // PUT /api/v1/employees/:id
-router.put('/:id', async (req: Request, res: Response) => {
+router.put('/:id', canManage, async (req: Request, res: Response) => {
   // Only these fields can change here. Anything else, including update operators like `$set` and
   // dotted paths, is dropped, so the assistant login fields change only through /:id/assistant-login.
   const input = (req.body ?? {}) as Record<string, unknown>;
@@ -224,7 +216,7 @@ router.put('/:id', async (req: Request, res: Response) => {
 });
 
 // DELETE /api/v1/employees/:id  (soft delete)
-router.delete('/:id', async (req: Request, res: Response) => {
+router.delete('/:id', canManage, async (req: Request, res: Response) => {
   const emp = await Employee.findByIdAndUpdate(req.params.id, { isActive: false }, { new: true });
   if (!emp) { res.status(404).json({ error: 'Not found' }); return; }
   await masterIdCache.refresh();
